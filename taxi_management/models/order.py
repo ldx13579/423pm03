@@ -6,12 +6,14 @@ from datetime import datetime
 
 class OrderStatus(Enum):
     PENDING = "pending"
+    IN_GRAB = "in_grab"
     ASSIGNED = "assigned"
     ACCEPTED = "accepted"
     PICKED_UP = "picked_up"
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+    EXPIRED = "expired"
 
 
 @dataclass
@@ -27,6 +29,8 @@ class Order:
     driver_id: Optional[str] = None
     status: OrderStatus = OrderStatus.PENDING
     created_at: datetime = field(default_factory=datetime.now)
+    assigned_at: Optional[datetime] = None
+    in_grab_at: Optional[datetime] = None
     accepted_at: Optional[datetime] = None
     picked_up_at: Optional[datetime] = None
     dropped_off_at: Optional[datetime] = None
@@ -65,6 +69,15 @@ class Order:
         self.platform_fee = self.total_fare * platform_fee_percent
         self.driver_earnings = self.total_fare - self.platform_fee
     
+    def move_to_grab(self) -> None:
+        self.status = OrderStatus.IN_GRAB
+        self.in_grab_at = datetime.now()
+    
+    def assign_to_driver(self, driver_id: str) -> None:
+        self.driver_id = driver_id
+        self.status = OrderStatus.ASSIGNED
+        self.assigned_at = datetime.now()
+    
     def accept(self, driver_id: str) -> None:
         self.driver_id = driver_id
         self.status = OrderStatus.ACCEPTED
@@ -84,12 +97,16 @@ class Order:
     def cancel(self) -> None:
         self.status = OrderStatus.CANCELLED
     
+    def expire(self) -> None:
+        self.status = OrderStatus.EXPIRED
+    
     def get_trip_duration(self) -> float:
         if self.picked_up_at and self.dropped_off_at:
             return (self.dropped_off_at - self.picked_up_at).total_seconds() / 60
         return 0.0
     
     def to_dict(self) -> Dict:
+        created_at_str = self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None
         return {
             'order_id': self.order_id,
             'passenger_id': self.passenger_id,
@@ -105,7 +122,15 @@ class Order:
                 'longitude': self.dropoff_longitude,
                 'address': self.dropoff_address
             },
-            'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
+            'created_at': created_at_str,
+            'timestamps': {
+                'created_at': created_at_str,
+                'in_grab_at': self.in_grab_at.strftime('%Y-%m-%d %H:%M:%S') if self.in_grab_at else None,
+                'assigned_at': self.assigned_at.strftime('%Y-%m-%d %H:%M:%S') if self.assigned_at else None,
+                'accepted_at': self.accepted_at.strftime('%Y-%m-%d %H:%M:%S') if self.accepted_at else None,
+                'picked_up_at': self.picked_up_at.strftime('%Y-%m-%d %H:%M:%S') if self.picked_up_at else None,
+                'dropped_off_at': self.dropped_off_at.strftime('%Y-%m-%d %H:%M:%S') if self.dropped_off_at else None
+            },
             'distance': round(self.distance, 2),
             'duration': round(self.duration, 2),
             'fare': {

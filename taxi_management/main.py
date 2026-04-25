@@ -7,11 +7,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from .models import (
     Driver, DriverStatus, Passenger, Order, OrderStatus,
-    Review, Complaint, GPSPoint, GPSTrack
+    Review, Complaint, GPSPoint, GPSTrack,
+    Carpool, CarpoolStatus, PassengerCarpoolInfo, PassengerCarpoolStatus,
+    EmergencyAlert, EmergencyContact, EmergencyType, EmergencyStatus,
+    Heatmap, HeatmapGrid, SurgeZone, SurgeLevel, PricingAdjustment, DemandMetrics
 )
 from .modules import (
     DispatchSystem, DispatchMode, PricingSystem,
-    ReviewSystem, SettlementSystem, SettlementPeriod
+    ReviewSystem, SettlementSystem, SettlementPeriod,
+    CarpoolSystem, HeatmapSystem, EmergencySystem, DynamicPricingSystem
 )
 from .utils.helpers import (
     generate_id, format_currency, format_duration,
@@ -26,6 +30,11 @@ class TaxiManagementSystem:
         self.pricing_system = PricingSystem()
         self.review_system = ReviewSystem()
         self.settlement_system = SettlementSystem()
+        
+        self.carpool_system = CarpoolSystem()
+        self.heatmap_system = HeatmapSystem()
+        self.emergency_system = EmergencySystem()
+        self.dynamic_pricing_system = DynamicPricingSystem()
         
         self.passengers: Dict[str, Passenger] = {}
         self.current_user: Optional[str] = None
@@ -58,6 +67,14 @@ class TaxiManagementSystem:
                 longitude=lon
             )
             self.dispatch_system.register_driver(driver)
+            
+            if i == 0:
+                self.emergency_system.add_emergency_contact(
+                    driver_id=driver_id,
+                    name="张太太",
+                    phone="13900139001",
+                    relation="配偶"
+                )
         
         sample_passengers = [
             ("乘客小明", "13900139001"),
@@ -76,6 +93,14 @@ class TaxiManagementSystem:
                 longitude=lon
             )
             self.passengers[passenger_id] = passenger
+        
+        self._refresh_heatmap()
+    
+    def _refresh_heatmap(self):
+        self.heatmap_system.refresh_from_drivers_and_orders(
+            drivers=self.dispatch_system.drivers,
+            orders=self.dispatch_system.orders
+        )
     
     def run(self):
         while True:
@@ -168,35 +193,51 @@ class TaxiManagementSystem:
     def _show_passenger_menu(self):
         passenger = self.passengers[self.current_user]
         
+        existing_carpool = self.carpool_system.get_carpool_by_passenger(self.current_user)
+        
         print(f"当前用户: {passenger.name} (乘客)")
+        if existing_carpool:
+            print(f"拼车状态: {existing_carpool.status.value} ({existing_carpool.get_passenger_count()}人拼车)")
         print()
         print("乘客功能菜单：")
         print()
-        print_menu([
+        
+        menu_items = [
             "叫车下单",
+            "发起拼车请求",
+            "查看我的拼车状态",
+            "取消拼车请求",
             "查看我的订单",
             "对订单进行评价",
             "投诉订单",
             "查看我的账户信息",
             "切换派单模式",
             "退出登录"
-        ])
+        ]
         
-        choice = get_valid_integer("请选择: ", 1, 7)
+        print_menu(menu_items)
+        
+        choice = get_valid_integer("请选择: ", 1, len(menu_items))
         
         if choice == 1:
             self._passenger_book_ride()
         elif choice == 2:
-            self._passenger_view_orders()
+            self._passenger_request_carpool()
         elif choice == 3:
-            self._passenger_submit_review()
+            self._passenger_view_carpool()
         elif choice == 4:
-            self._passenger_submit_complaint()
+            self._passenger_cancel_carpool()
         elif choice == 5:
-            self._passenger_view_account()
+            self._passenger_view_orders()
         elif choice == 6:
-            self._switch_dispatch_mode()
+            self._passenger_submit_review()
         elif choice == 7:
+            self._passenger_submit_complaint()
+        elif choice == 8:
+            self._passenger_view_account()
+        elif choice == 9:
+            self._switch_dispatch_mode()
+        elif choice == 10:
             self.current_user = None
             self.user_type = None
     
@@ -269,12 +310,14 @@ class TaxiManagementSystem:
             for order in my_orders:
                 status_text = {
                     OrderStatus.PENDING: "待分配",
+                    OrderStatus.IN_GRAB: "抢单中",
                     OrderStatus.ASSIGNED: "已分配",
                     OrderStatus.ACCEPTED: "已接单",
                     OrderStatus.PICKED_UP: "已接驾",
                     OrderStatus.IN_PROGRESS: "行程中",
                     OrderStatus.COMPLETED: "已完成",
-                    OrderStatus.CANCELLED: "已取消"
+                    OrderStatus.CANCELLED: "已取消",
+                    OrderStatus.EXPIRED: "已过期"
                 }.get(order.status, "未知")
                 
                 print(f"\n{'='*50}")
@@ -465,7 +508,11 @@ class TaxiManagementSystem:
             DriverStatus.ON_TRIP: "行程中"
         }.get(driver.status, "未知")
         
+        active_emergency = self.emergency_system.get_active_alert_for_driver(self.current_user)
+        
         print(f"当前用户: {driver.name} (司机) | 状态: {status_text}")
+        if active_emergency:
+            print(f"🚨 紧急求助中: {active_emergency.emergency_type.value}")
         print()
         print("司机功能菜单：")
         print()
@@ -477,6 +524,11 @@ class TaxiManagementSystem:
         else:
             menu_options.append("下线")
         
+        if active_emergency:
+            menu_options.append("🚨 查看紧急求助状态")
+        else:
+            menu_options.append("🚨 紧急求助")
+        
         pending_orders = self.dispatch_system.get_pending_orders_for_driver(self.current_user)
         if pending_orders:
             menu_options.append(f"查看待接订单 ({len(pending_orders)}个)")
@@ -485,6 +537,8 @@ class TaxiManagementSystem:
             menu_options.append("完成当前行程")
         
         menu_options.extend([
+            "查看热力图推荐",
+            "管理紧急联系人",
             "查看我的订单历史",
             "查看我的统计信息",
             "更新当前位置",
@@ -501,6 +555,14 @@ class TaxiManagementSystem:
             self._driver_go_online()
         elif selected_option == "下线":
             self._driver_go_offline()
+        elif selected_option == "🚨 紧急求助":
+            self._driver_trigger_emergency()
+        elif selected_option == "🚨 查看紧急求助状态":
+            self._driver_view_emergency_status()
+        elif selected_option == "查看热力图推荐":
+            self._driver_view_heatmap_recommendation()
+        elif selected_option == "管理紧急联系人":
+            self._driver_manage_emergency_contacts()
         elif selected_option.startswith("查看待接订单"):
             self._driver_view_pending_orders()
         elif selected_option == "完成当前行程":
@@ -717,12 +779,14 @@ class TaxiManagementSystem:
             for order in my_orders:
                 status_text = {
                     OrderStatus.PENDING: "待分配",
+                    OrderStatus.IN_GRAB: "抢单中",
                     OrderStatus.ASSIGNED: "已分配",
                     OrderStatus.ACCEPTED: "已接单",
                     OrderStatus.PICKED_UP: "已接驾",
                     OrderStatus.IN_PROGRESS: "行程中",
                     OrderStatus.COMPLETED: "已完成",
-                    OrderStatus.CANCELLED: "已取消"
+                    OrderStatus.CANCELLED: "已取消",
+                    OrderStatus.EXPIRED: "已过期"
                 }.get(order.status, "未知")
                 
                 print(f"\n{'='*50}")
@@ -811,41 +875,57 @@ class TaxiManagementSystem:
         input("按回车继续...")
     
     def _show_admin_menu(self):
+        active_emergencies = self.emergency_system.get_active_alerts()
+        
         print("当前用户: 管理员")
+        if active_emergencies:
+            print(f"🚨 活跃紧急求助: {len(active_emergencies)}起")
         print()
         print("管理员功能菜单：")
         print()
-        print_menu([
+        
+        menu_items = [
+            "查看紧急求助",
             "查看所有司机",
             "查看所有订单",
             "查看所有评价",
             "处理投诉",
+            "查看拼车统计",
+            "查看动态调价",
             "生成结算单",
             "查看结算单",
             "查看定价配置",
             "修改定价配置",
             "退出登录"
-        ])
+        ]
         
-        choice = get_valid_integer("请选择: ", 1, 9)
+        print_menu(menu_items)
+        
+        choice = get_valid_integer("请选择: ", 1, len(menu_items))
         
         if choice == 1:
-            self._admin_view_all_drivers()
+            self._admin_view_emergency_alerts()
         elif choice == 2:
-            self._admin_view_all_orders()
+            self._admin_view_all_drivers()
         elif choice == 3:
-            self._admin_view_all_reviews()
+            self._admin_view_all_orders()
         elif choice == 4:
-            self._admin_handle_complaints()
+            self._admin_view_all_reviews()
         elif choice == 5:
-            self._admin_generate_settlement()
+            self._admin_handle_complaints()
         elif choice == 6:
-            self._admin_view_settlements()
+            self._admin_view_carpool_statistics()
         elif choice == 7:
-            self._admin_view_pricing_config()
+            self._admin_view_dynamic_pricing()
         elif choice == 8:
-            self._admin_update_pricing_config()
+            self._admin_generate_settlement()
         elif choice == 9:
+            self._admin_view_settlements()
+        elif choice == 10:
+            self._admin_view_pricing_config()
+        elif choice == 11:
+            self._admin_update_pricing_config()
+        elif choice == 12:
             self.current_user = None
             self.user_type = None
     
@@ -1139,6 +1219,513 @@ class TaxiManagementSystem:
         
         print("\n定价配置已更新！")
         input("按回车继续...")
+    
+    def _passenger_request_carpool(self):
+        passenger = self.passengers[self.current_user]
+        
+        existing_carpool = self.carpool_system.get_carpool_by_passenger(self.current_user)
+        if existing_carpool:
+            print(f"\n您已有一个拼车请求，状态: {existing_carpool.status.value}")
+            input("按回车继续...")
+            return
+        
+        print("\n--- 发起拼车请求 ---")
+        
+        print(f"\n当前位置: 纬度 {passenger.latitude:.4f}, 经度 {passenger.longitude:.4f}")
+        print("\n请输入目的地坐标:")
+        
+        try:
+            dest_lat = get_valid_float("目的地纬度 (39.9左右): ", 39.0, 41.0)
+            dest_lon = get_valid_float("目的地经度 (116.4左右): ", 115.0, 118.0)
+        except KeyboardInterrupt:
+            return
+        
+        seats = get_valid_integer("请选择拼车座位数 (1-3): ", 1, 3)
+        
+        print("\n您可以设置最大绕路容忍度（公里）:")
+        print("  1. 2公里 (推荐)")
+        print("  2. 3公里")
+        print("  3. 5公里")
+        
+        detour_choice = get_valid_integer("请选择: ", 1, 3)
+        detour_tolerance_km = [2.0, 3.0, 5.0][detour_choice - 1]
+        
+        print("\n正在搜索可匹配的拼车...")
+        
+        carpool, is_new = self.carpool_system.request_carpool(
+            passenger_id=self.current_user,
+            pickup_lat=passenger.latitude,
+            pickup_lon=passenger.longitude,
+            dropoff_lat=dest_lat,
+            dropoff_lon=dest_lon,
+            seats=seats,
+            detour_tolerance_km=detour_tolerance_km
+        )
+        
+        if is_new:
+            print(f"\n✓ 已创建新的拼车请求 (ID: {carpool.carpool_id})")
+            print("正在等待其他乘客加入...")
+        else:
+            print(f"\n✓ 已加入拼车 (ID: {carpool.carpool_id})")
+            print(f"当前拼车人数: {carpool.get_passenger_count()}人")
+        
+        input("按回车继续...")
+    
+    def _passenger_view_carpool(self):
+        carpool = self.carpool_system.get_carpool_by_passenger(self.current_user)
+        
+        if not carpool:
+            print("\n您没有进行中的拼车请求")
+            input("按回车继续...")
+            return
+        
+        print("\n--- 我的拼车状态 ---")
+        print(f"\n拼车ID: {carpool.carpool_id}")
+        print(f"状态: {carpool.status.value}")
+        print(f"当前乘客数: {carpool.get_passenger_count()}/{carpool.max_capacity}人")
+        
+        if carpool.assigned_driver_id:
+            print(f"分配司机: {carpool.assigned_driver_id}")
+        
+        if carpool.estimated_total_fare:
+            print(f"预估总费用: {format_currency(carpool.estimated_total_fare)}")
+        
+        print(f"\n乘客列表:")
+        for info in carpool.passengers:
+            status_text = {
+                PassengerCarpoolStatus.WAITING: "等待中",
+                PassengerCarpoolStatus.MATCHED: "已匹配",
+                PassengerCarpoolStatus.PICKED_UP: "已接驾",
+                PassengerCarpoolStatus.DROPPED_OFF: "已送达",
+                PassengerCarpoolStatus.CANCELLED: "已取消"
+            }.get(info.status, "未知")
+            
+            is_me = " (您)" if info.passenger_id == self.current_user else ""
+            print(f"  - {info.passenger_id}{is_me}: {status_text}")
+            if info.estimated_share:
+                print(f"      预估分摊费用: {format_currency(info.estimated_share)}")
+        
+        input("按回车继续...")
+    
+    def _passenger_cancel_carpool(self):
+        carpool = self.carpool_system.get_carpool_by_passenger(self.current_user)
+        
+        if not carpool:
+            print("\n您没有进行中的拼车请求")
+            input("按回车继续...")
+            return
+        
+        print(f"\n当前拼车状态: {carpool.status.value}")
+        
+        if carpool.status in [CarpoolStatus.IN_PROGRESS, CarpoolStatus.COMPLETED]:
+            print("行程已开始，无法取消拼车")
+            input("按回车继续...")
+            return
+        
+        if confirm_action("确认取消您的拼车请求？"):
+            if carpool.get_passenger_count() <= 1:
+                self.carpool_system.cancel_carpool(carpool.carpool_id, "乘客取消")
+                print("\n✓ 拼车已取消")
+            else:
+                self.carpool_system.remove_passenger(carpool.carpool_id, self.current_user)
+                print("\n✓ 已退出拼车")
+        
+        input("按回车继续...")
+    
+    def _driver_trigger_emergency(self):
+        driver = self.dispatch_system.drivers[self.current_user]
+        
+        active_alert = self.emergency_system.get_active_alert_for_driver(self.current_user)
+        if active_alert:
+            print(f"\n您已有一个活跃的紧急求助 (ID: {active_alert.alert_id})")
+            input("按回车继续...")
+            return
+        
+        print("\n" + "="*50)
+        print("🚨 紧急求助 - 请选择求助类型")
+        print("="*50)
+        print()
+        print("1. 交通事故")
+        print("2. 医疗紧急")
+        print("3. 乘客骚扰")
+        print("4. 安全威胁")
+        print("5. 其他紧急情况")
+        print("0. 取消")
+        
+        choice = get_valid_integer("\n请选择: ", 0, 5)
+        
+        if choice == 0:
+            return
+        
+        emergency_types = [
+            EmergencyType.ACCIDENT,
+            EmergencyType.MEDICAL,
+            EmergencyType.HARASSMENT,
+            EmergencyType.SECURITY,
+            EmergencyType.OTHER
+        ]
+        emergency_type = emergency_types[choice - 1]
+        
+        print(f"\n🚨 正在上报紧急求助: {emergency_type.value}")
+        print(f"位置: 纬度 {driver.latitude:.4f}, 经度 {driver.longitude:.4f}")
+        
+        alert = self.emergency_system.trigger_emergency(
+            driver_id=self.current_user,
+            emergency_type=emergency_type,
+            latitude=driver.latitude,
+            longitude=driver.longitude
+        )
+        
+        if alert:
+            print(f"\n✓ 紧急求助已发送！求助ID: {alert.alert_id}")
+            print("平台和您的紧急联系人已收到通知")
+            print("请保持电话畅通，平台客服将立即联系您")
+        else:
+            print("\n✗ 发送失败，请重试")
+        
+        input("按回车继续...")
+    
+    def _driver_view_emergency_status(self):
+        alert = self.emergency_system.get_active_alert_for_driver(self.current_user)
+        
+        if not alert:
+            print("\n您没有活跃的紧急求助")
+            input("按回车继续...")
+            return
+        
+        print("\n--- 紧急求助状态 ---")
+        print(f"\n求助ID: {alert.alert_id}")
+        print(f"类型: {alert.emergency_type.value}")
+        print(f"状态: {alert.status.value}")
+        print(f"触发时间: {alert.triggered_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"当前位置: 纬度 {alert.latest_latitude:.4f}, 经度 {alert.latest_longitude:.4f}")
+        
+        if alert.status == EmergencyStatus.RESOLVED:
+            print(f"解决时间: {alert.resolved_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        
+        if alert.notes:
+            print(f"备注: {alert.notes}")
+        
+        print(f"\n通知状态:")
+        print(f"  平台通知: {'✓ 已发送' if alert.platform_notified else '未发送'}")
+        print(f"  紧急联系人: {'✓ 已通知' if alert.emergency_contacts_notified else '未通知'}")
+        
+        input("按回车继续...")
+    
+    def _driver_view_heatmap_recommendation(self):
+        driver = self.dispatch_system.drivers[self.current_user]
+        
+        print("\n--- 热力图推荐 ---")
+        
+        self._refresh_heatmap()
+        
+        recommendation = self.heatmap_system.get_driver_recommendation(
+            driver_lat=driver.latitude,
+            driver_lon=driver.longitude,
+            max_distance_km=5.0
+        )
+        
+        if not recommendation:
+            print("\n当前没有特别推荐的区域")
+            input("按回车继续...")
+            return
+        
+        print(f"\n当前位置: 纬度 {driver.latitude:.4f}, 经度 {driver.longitude:.4f}")
+        
+        print(f"\n推荐待客区域 (按优先级排序):")
+        for i, (grid, dist, demand) in enumerate(recommendation[:5], 1):
+            density_level = "低"
+            if grid.density_score >= 7.0:
+                density_level = "高"
+            elif grid.density_score >= 4.0:
+                density_level = "中"
+            
+            print(f"\n{i}. 网格 {grid.grid_id} (距离您 {dist:.1f}公里)")
+            print(f"   订单密度: {density_level} ({grid.density_score:.1f}/10)")
+            print(f"   网格范围: 纬度 {grid.center_lat:.4f}, 经度 {grid.center_lon:.4f}")
+            
+            if grid.order_count > 0:
+                print(f"   活跃订单: {grid.order_count}个")
+            if grid.idle_driver_count > 0:
+                print(f"   空闲司机: {grid.idle_driver_count}人")
+            
+            if demand:
+                ratio = demand.demand_supply_ratio
+                if ratio > 2.0:
+                    print(f"   ⚠ 供需紧张: {ratio:.1f}订单/司机")
+        
+        hot_areas = self.heatmap_system.get_hot_areas(min_density_score=5.0)
+        if hot_areas:
+            print(f"\n\n热门区域汇总:")
+            for area in hot_areas[:3]:
+                print(f"  - {area['grid_id']}: {area['density_level']}密度 ({area['order_count']}订单)")
+        
+        input("按回车继续...")
+    
+    def _driver_manage_emergency_contacts(self):
+        contacts = self.emergency_system.get_emergency_contacts(self.current_user)
+        
+        print("\n--- 紧急联系人管理 ---")
+        
+        if contacts:
+            print(f"\n已设置 {len(contacts)} 个紧急联系人:")
+            for i, contact in enumerate(contacts, 1):
+                print(f"\n{i}. {contact.name}")
+                print(f"   电话: {contact.phone}")
+                print(f"   关系: {contact.relation}")
+        else:
+            print("\n您还没有设置紧急联系人")
+        
+        print("\n操作选项:")
+        print("1. 添加紧急联系人")
+        if contacts:
+            print("2. 删除紧急联系人")
+        print("0. 返回")
+        
+        max_choice = 2 if contacts else 1
+        choice = get_valid_integer("请选择: ", 0, max_choice)
+        
+        if choice == 0:
+            return
+        
+        if choice == 1:
+            print("\n--- 添加紧急联系人 ---")
+            name = input("姓名: ").strip()
+            if not name:
+                print("姓名不能为空")
+                input("按回车继续...")
+                return
+            
+            phone = input("电话: ").strip()
+            if not phone:
+                print("电话不能为空")
+                input("按回车继续...")
+                return
+            
+            relation = input("关系 (如: 配偶、父母、朋友): ").strip() or "其他"
+            
+            if len(contacts) >= 3:
+                print("\n最多只能添加3个紧急联系人")
+                input("按回车继续...")
+                return
+            
+            self.emergency_system.add_emergency_contact(
+                driver_id=self.current_user,
+                name=name,
+                phone=phone,
+                relation=relation
+            )
+            print("\n✓ 紧急联系人已添加")
+        
+        elif choice == 2 and contacts:
+            if len(contacts) == 1:
+                if confirm_action(f"确定删除联系人 {contacts[0].name}？"):
+                    self.emergency_system.remove_emergency_contact(contacts[0].contact_id)
+                    print("\n✓ 联系人已删除")
+            else:
+                idx = get_valid_integer("请选择要删除的联系人编号: ", 1, len(contacts)) - 1
+                contact = contacts[idx]
+                if confirm_action(f"确定删除联系人 {contact.name}？"):
+                    self.emergency_system.remove_emergency_contact(contact.contact_id)
+                    print("\n✓ 联系人已删除")
+        
+        input("按回车继续...")
+    
+    def _admin_view_emergency_alerts(self):
+        print("\n--- 紧急求助管理 ---")
+        
+        active_alerts = self.emergency_system.get_active_alerts()
+        all_alerts = self.emergency_system.get_all_alerts()
+        
+        print(f"\n活跃求助: {len(active_alerts)}起")
+        print(f"历史求助: {len(all_alerts) - len(active_alerts)}起")
+        
+        if active_alerts:
+            print(f"\n{'='*50}")
+            print("🚨 活跃求助列表:")
+            for alert in active_alerts:
+                print(f"\n{'='*50}")
+                print(f"求助ID: {alert.alert_id}")
+                print(f"司机ID: {alert.driver_id}")
+                print(f"类型: {alert.emergency_type.value}")
+                print(f"状态: {alert.status.value}")
+                print(f"触发时间: {alert.triggered_at.strftime('%Y-%m-%d %H:%M:%S')}")
+                print(f"当前位置: 纬度 {alert.latest_latitude:.4f}, 经度 {alert.latest_longitude:.4f}")
+                
+                print("\n操作选项:")
+                if alert.status == EmergencyStatus.ACTIVE:
+                    print("1. 标记为已响应")
+                elif alert.status == EmergencyStatus.RESPONDING:
+                    print("1. 标记为已解决")
+                    print("2. 标记为误报")
+                print("0. 跳过")
+                
+                action = get_valid_integer("请选择: ", 0, 2)
+                
+                if action == 1:
+                    if alert.status == EmergencyStatus.ACTIVE:
+                        self.emergency_system.start_response(alert.alert_id)
+                        print("✓ 已标记为响应中")
+                    elif alert.status == EmergencyStatus.RESPONDING:
+                        note = input("请输入解决备注: ").strip()
+                        self.emergency_system.resolve_alert(alert.alert_id, note)
+                        print("✓ 已标记为已解决")
+                elif action == 2 and alert.status == EmergencyStatus.RESPONDING:
+                    note = input("请输入误报说明: ").strip()
+                    self.emergency_system.mark_false_alarm(alert.alert_id, note)
+                    print("✓ 已标记为误报")
+        
+        if all_alerts and not active_alerts:
+            print(f"\n最近的历史求助:")
+            for alert in all_alerts[-5:]:
+                print(f"\n  求助ID: {alert.alert_id}")
+                print(f"  司机ID: {alert.driver_id}")
+                print(f"  类型: {alert.emergency_type.value}")
+                print(f"  状态: {alert.status.value}")
+                print(f"  时间: {alert.triggered_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        
+        input("按回车继续...")
+    
+    def _admin_view_carpool_statistics(self):
+        print("\n--- 拼车统计 ---")
+        
+        carpool_stats = self.carpool_system.get_statistics()
+        
+        print(f"\n拼车概览:")
+        print(f"  总拼车数: {carpool_stats['total_carpools']}")
+        print(f"  进行中: {carpool_stats['active_carpools']}")
+        print(f"  已完成: {carpool_stats['completed_carpools']}")
+        print(f"  已取消: {carpool_stats['cancelled_carpools']}")
+        print(f"  总乘客数: {carpool_stats['total_passengers']}")
+        print(f"  平均每车人数: {carpool_stats['avg_passengers_per_carpool']:.1f}")
+        
+        active_carpools = self.carpool_system.get_all_carpools()
+        if active_carpools:
+            print(f"\n{'='*50}")
+            print("进行中的拼车:")
+            for carpool in active_carpools[:10]:
+                print(f"\n  拼车ID: {carpool.carpool_id}")
+                print(f"  状态: {carpool.status.value}")
+                print(f"  乘客数: {carpool.get_passenger_count()}/{carpool.max_capacity}")
+                if carpool.assigned_driver_id:
+                    print(f"  分配司机: {carpool.assigned_driver_id}")
+        
+        input("按回车继续...")
+    
+    def _admin_view_dynamic_pricing(self):
+        print("\n--- 动态调价管理 ---")
+        
+        self._refresh_heatmap()
+        
+        print("\n当前区域供需情况 (热力图网格):")
+        
+        grids = self.heatmap_system.get_all_grids()
+        if grids:
+            grids_with_demand = []
+            for grid in grids:
+                if grid.order_count > 0 or grid.idle_driver_count > 0:
+                    demand = DemandMetrics(
+                        total_orders=grid.order_count,
+                        idle_drivers=grid.idle_driver_count if grid.idle_driver_count > 0 else 1,
+                        center_lat=grid.center_lat,
+                        center_lon=grid.center_lon,
+                        radius_km=0.5
+                    )
+                    grids_with_demand.append((grid, demand))
+            
+            if grids_with_demand:
+                grids_with_demand.sort(key=lambda x: x[1].demand_supply_ratio, reverse=True)
+                
+                for grid, demand in grids_with_demand[:10]:
+                    multiplier = self.dynamic_pricing_system.get_surge_multiplier_for_region(
+                        lat=grid.center_lat,
+                        lon=grid.center_lon
+                    )
+                    
+                    ratio = demand.demand_supply_ratio
+                    status = "正常"
+                    if multiplier > 1.5:
+                        status = "特高峰"
+                    elif multiplier > 1.2:
+                        status = "高峰"
+                    elif multiplier < 1.0:
+                        status = "低谷"
+                    
+                    print(f"\n网格 {grid.grid_id}:")
+                    print(f"  供需比: {ratio:.1f}订单/司机")
+                    print(f"  加价倍数: {multiplier}x")
+                    print(f"  状态: {status}")
+                    print(f"  订单数: {grid.order_count}, 空闲司机: {grid.idle_driver_count}")
+            else:
+                print("\n当前没有活跃的订单或司机数据")
+        else:
+            print("\n暂无热力图数据")
+        
+        surge_zones = self.dynamic_pricing_system.get_all_surge_zones()
+        if surge_zones:
+            print(f"\n{'='*50}")
+            print("已设置的高峰加价区域:")
+            for zone in surge_zones:
+                level_text = {
+                    SurgeLevel.LOW: "低峰 (降价)",
+                    SurgeLevel.NORMAL: "正常",
+                    SurgeLevel.MEDIUM: "中高峰",
+                    SurgeLevel.HIGH: "高峰",
+                    SurgeLevel.VERY_HIGH: "特高峰",
+                    SurgeLevel.EXTREME: "极高峰"
+                }.get(zone.current_level, "未知")
+                
+                print(f"\n  区域ID: {zone.zone_id}")
+                print(f"  范围: 纬度 {zone.center_lat:.4f}, 经度 {zone.center_lon:.4f}, 半径 {zone.radius_km}公里")
+                print(f"  当前等级: {level_text}")
+                print(f"  加价倍数: {zone.multiplier}x")
+        
+        print("\n操作选项:")
+        print("1. 手动设置高峰加价区域")
+        print("0. 返回")
+        
+        choice = get_valid_integer("请选择: ", 0, 1)
+        
+        if choice == 1:
+            print("\n--- 设置高峰加价区域 ---")
+            
+            try:
+                lat = get_valid_float("中心纬度: ", 39.0, 41.0)
+                lon = get_valid_float("中心经度: ", 115.0, 118.0)
+                radius = get_valid_float("半径 (公里, 默认2): ", 0.5, 10.0, default=2.0)
+            except KeyboardInterrupt:
+                return
+            
+            print("\n选择高峰等级:")
+            print("1. 低峰 (0.9x)")
+            print("2. 正常 (1.0x)")
+            print("3. 中高峰 (1.3x)")
+            print("4. 高峰 (1.6x)")
+            print("5. 特高峰 (2.0x)")
+            print("6. 极高峰 (2.5x)")
+            
+            level_choice = get_valid_integer("请选择: ", 1, 6)
+            levels = [
+                SurgeLevel.LOW,
+                SurgeLevel.NORMAL,
+                SurgeLevel.MEDIUM,
+                SurgeLevel.HIGH,
+                SurgeLevel.VERY_HIGH,
+                SurgeLevel.EXTREME
+            ]
+            level = levels[level_choice - 1]
+            
+            reason = input("设置原因 (可选): ").strip()
+            
+            self.dynamic_pricing_system.create_surge_zone(
+                center_lat=lat,
+                center_lon=lon,
+                radius_km=radius,
+                surge_level=level,
+                reason=reason or "管理员设置"
+            )
+            print("\n✓ 高峰加价区域已设置")
+            input("按回车继续...")
 
 
 def main():
