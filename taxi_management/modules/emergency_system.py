@@ -1,7 +1,9 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Callable, Any
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import threading
 import uuid
+import json
 
 from ..models import (
     EmergencyAlert, EmergencyContact,
@@ -10,12 +12,52 @@ from ..models import (
 )
 
 
+class NotificationChannel:
+    SMS = "sms"
+    VOICE = "voice"
+    APP_PUSH = "app_push"
+    EMAIL = "email"
+    PLATFORM_ALERT = "platform_alert"
+
+
+@dataclass
+class NotificationLog:
+    log_id: str
+    alert_id: str
+    channel: str
+    recipient_type: str
+    recipient_name: str
+    recipient_contact: str
+    sent_at: datetime
+    status: str
+    message: str
+    error_message: Optional[str] = None
+
+
 class EmergencySystem:
     def __init__(self):
         self.alerts: Dict[str, EmergencyAlert] = {}
         self.driver_contacts: Dict[str, List[EmergencyContact]] = {}
-        self.notification_callbacks: List = []
+        self.notification_callbacks: List[Callable] = []
+        self.notification_logs: List[NotificationLog] = []
         self._lock = threading.RLock()
+        
+        self.sms_gateway_config: Dict = {
+            'enabled': True,
+            'provider': 'simulated',
+            'api_key': None
+        }
+        self.voice_call_config: Dict = {
+            'enabled': True,
+            'provider': 'simulated'
+        }
+        self.app_push_config: Dict = {
+            'enabled': True
+        }
+        self.platform_alert_config: Dict = {
+            'enabled': True,
+            'alert_duration_minutes': 30
+        }
     
     def add_emergency_contact(
         self,
@@ -107,6 +149,43 @@ class EmergencySystem:
     def _send_platform_notification(self, alert: EmergencyAlert) -> None:
         alert.notified_platform = True
         
+        emergency_type_names = {
+            EmergencyType.ACCIDENT: "交通事故",
+            EmergencyType.MEDICAL: "医疗紧急情况",
+            EmergencyType.HARASSMENT: "乘客骚扰事件",
+            EmergencyType.SECURITY: "安全威胁",
+            EmergencyType.OTHER: "其他紧急情况"
+        }
+        type_name = emergency_type_names.get(alert.emergency_type, "紧急情况")
+        
+        message = (
+            f"【平台紧急告警】\n"
+            f"告警ID: {alert.alert_id}\n"
+            f"司机ID: {alert.driver_id}\n"
+            f"紧急类型: {type_name}\n"
+            f"当前位置: 纬度 {alert.latitude:.4f}, 经度 {alert.longitude:.4f}\n"
+            f"触发时间: {alert.created_at.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"{'订单ID: ' + alert.order_id if alert.order_id else ''}\n"
+            f"{'乘客ID: ' + alert.passenger_id if alert.passenger_id else ''}\n"
+            f"{'描述: ' + alert.description if alert.description else ''}"
+        ).strip()
+        
+        print("\n" + "="*60)
+        print("🚨 平台紧急告警 - 已发送至平台监控系统")
+        print("="*60)
+        print(message)
+        print("="*60 + "\n")
+        
+        self._log_notification(
+            alert_id=alert.alert_id,
+            channel=NotificationChannel.PLATFORM_ALERT,
+            recipient_type="platform",
+            recipient_name="平台监控中心",
+            recipient_contact="platform@taxi-management.com",
+            message=message,
+            status="sent"
+        )
+        
         for callback in self.notification_callbacks:
             try:
                 callback('platform', alert)
@@ -116,15 +195,118 @@ class EmergencySystem:
     def _notify_emergency_contacts(self, alert: EmergencyAlert) -> None:
         contacts = self.driver_contacts.get(alert.driver_id, [])
         
+        if not contacts:
+            print(f"\n⚠  司机 {alert.driver_id} 未设置紧急联系人")
+            return
+        
+        emergency_type_names = {
+            EmergencyType.ACCIDENT: "交通事故",
+            EmergencyType.MEDICAL: "医疗紧急情况",
+            EmergencyType.HARASSMENT: "乘客骚扰事件",
+            EmergencyType.SECURITY: "安全威胁",
+            EmergencyType.OTHER: "其他紧急情况"
+        }
+        type_name = emergency_type_names.get(alert.emergency_type, "紧急情况")
+        
         for contact in contacts:
             if contact.notify_on_emergency:
                 alert.notified_contacts.append(contact.contact_id)
+                
+                sms_message = (
+                    f"【出租车管理系统紧急通知】\n"
+                    f"您好，{contact.name}（{contact.relation}）：\n"
+                    f"您的亲友正在遭遇紧急情况：\n"
+                    f"紧急类型: {type_name}\n"
+                    f"当前位置: 纬度 {alert.latitude:.4f}, 经度 {alert.longitude:.4f}\n"
+                    f"请立即拨打报警电话或联系平台客服。\n"
+                    f"平台客服电话: 400-888-8888\n"
+                    f"告警ID: {alert.alert_id}"
+                )
+                
+                print(f"\n📱 发送短信至 {contact.name} ({contact.phone}):")
+                print("-"*50)
+                print(sms_message)
+                print("-"*50)
+                
+                self._log_notification(
+                    alert_id=alert.alert_id,
+                    channel=NotificationChannel.SMS,
+                    recipient_type="emergency_contact",
+                    recipient_name=contact.name,
+                    recipient_contact=contact.phone,
+                    message=sms_message,
+                    status="sent"
+                )
+                
+                voice_message = (
+                    f"您好，{contact.name}，这里是出租车管理系统紧急呼叫。"
+                    f"您的亲友正在遭遇{type_name}，"
+                    f"当前位置是纬度{alert.latitude:.4f}，经度{alert.longitude:.4f}。"
+                    f"请立即采取行动或联系平台客服。告警ID是{alert.alert_id}。"
+                )
+                
+                print(f"\n📞 发起语音呼叫至 {contact.name} ({contact.phone}):")
+                print(f"   语音内容: {voice_message[:100]}...")
+                
+                self._log_notification(
+                    alert_id=alert.alert_id,
+                    channel=NotificationChannel.VOICE,
+                    recipient_type="emergency_contact",
+                    recipient_name=contact.name,
+                    recipient_contact=contact.phone,
+                    message=voice_message,
+                    status="sent"
+                )
                 
                 for callback in self.notification_callbacks:
                     try:
                         callback('contact', alert, contact)
                     except Exception:
                         pass
+    
+    def _log_notification(
+        self,
+        alert_id: str,
+        channel: str,
+        recipient_type: str,
+        recipient_name: str,
+        recipient_contact: str,
+        message: str,
+        status: str,
+        error_message: Optional[str] = None
+    ) -> None:
+        log_id = f"NL_{uuid.uuid4().hex[:12]}"
+        log = NotificationLog(
+            log_id=log_id,
+            alert_id=alert_id,
+            channel=channel,
+            recipient_type=recipient_type,
+            recipient_name=recipient_name,
+            recipient_contact=recipient_contact,
+            sent_at=datetime.now(),
+            message=message[:500] if len(message) > 500 else message,
+            status=status,
+            error_message=error_message
+        )
+        self.notification_logs.append(log)
+    
+    def get_notification_logs(
+        self,
+        alert_id: Optional[str] = None,
+        hours: int = 24
+    ) -> List[NotificationLog]:
+        with self._lock:
+            cutoff_time = datetime.now() - timedelta(hours=hours)
+            logs = [
+                log for log in self.notification_logs
+                if log.sent_at >= cutoff_time
+            ]
+            
+            if alert_id:
+                logs = [log for log in logs if log.alert_id == alert_id]
+            
+            logs.sort(key=lambda x: x.sent_at, reverse=True)
+            return logs
     
     def update_alert_location(
         self,

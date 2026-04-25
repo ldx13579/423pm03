@@ -27,34 +27,39 @@ class CarpoolSystem:
         passenger_id: str,
         pickup_lat: float,
         pickup_lon: float,
-        pickup_addr: str,
         dropoff_lat: float,
         dropoff_lon: float,
-        dropoff_addr: str,
-        seat_count: int = 1
-    ) -> PassengerCarpoolInfo:
+        seats: int = 1,
+        detour_tolerance_km: float = 2.0,
+        pickup_addr: str = "",
+        dropoff_addr: str = ""
+    ) -> Tuple[Optional[Carpool], bool]:
         with self._lock:
-            passenger_info = PassengerCarpoolInfo(
-                passenger_id=passenger_id,
-                pickup_latitude=pickup_lat,
-                pickup_longitude=pickup_lon,
-                pickup_address=pickup_addr,
-                dropoff_latitude=dropoff_lat,
-                dropoff_longitude=dropoff_lon,
-                dropoff_address=dropoff_addr,
-                seat_count=seat_count
-            )
+            original_max_detour = self.max_detour_km
+            self.max_detour_km = detour_tolerance_km
             
-            self.waiting_passengers[passenger_id] = passenger_info
-            
-            matched_carpool = self._find_matching_carpool(passenger_info)
-            
-            if matched_carpool:
-                self._add_to_carpool(matched_carpool, passenger_info)
-            else:
-                self._create_new_carpool(passenger_info)
-            
-            return passenger_info
+            try:
+                passenger_info = PassengerCarpoolInfo(
+                    passenger_id=passenger_id,
+                    pickup_latitude=pickup_lat,
+                    pickup_longitude=pickup_lon,
+                    pickup_address=pickup_addr,
+                    dropoff_latitude=dropoff_lat,
+                    dropoff_longitude=dropoff_lon,
+                    dropoff_address=dropoff_addr,
+                    seat_count=seats
+                )
+                
+                matched_carpool = self._find_matching_carpool(passenger_info)
+                
+                if matched_carpool:
+                    self._add_to_carpool(matched_carpool, passenger_info)
+                    return matched_carpool, False
+                else:
+                    carpool = self._create_new_carpool(passenger_info)
+                    return carpool, True
+            finally:
+                self.max_detour_km = original_max_detour
     
     def _find_matching_carpool(
         self,
@@ -313,10 +318,24 @@ class CarpoolSystem:
                 if c.status in [CarpoolStatus.WAITING_MATCH, CarpoolStatus.MATCHED, CarpoolStatus.IN_PROGRESS]
             ]
     
-    def check_expired_requests(self) -> List[str]:
+    def check_expired_requests(self) -> List[Dict]:
         with self._lock:
             expired = []
             now = datetime.now()
+            
+            for carpool in list(self.carpools.values()):
+                if carpool.status == CarpoolStatus.WAITING_MATCH:
+                    if carpool.created_at:
+                        elapsed = (now - carpool.created_at).total_seconds() / 60
+                        if elapsed > self.max_wait_minutes:
+                            if carpool.get_passenger_count() >= 1:
+                                self._finalize_carpool(carpool)
+                                expired.append({
+                                    'type': 'carpool_finalized',
+                                    'carpool_id': carpool.carpool_id,
+                                    'passenger_count': carpool.get_passenger_count(),
+                                    'reason': 'wait_timeout'
+                                })
             
             for passenger_id in list(self.waiting_passengers.keys()):
                 passenger = self.waiting_passengers[passenger_id]
@@ -327,13 +346,53 @@ class CarpoolSystem:
                     if matched:
                         self._add_to_carpool(matched, passenger)
                     else:
-                        self._create_new_carpool(passenger)
-                        carpool = self.get_carpool_by_passenger(passenger_id)
-                        if carpool:
-                            self._finalize_carpool(carpool)
-                            expired.append(passenger_id)
+                        carpool = self._create_new_carpool(passenger)
+                        self._finalize_carpool(carpool)
+                        expired.append({
+                            'type': 'passenger_expired',
+                            'passenger_id': passenger_id,
+                            'carpool_id': carpool.carpool_id,
+                            'reason': 'wait_timeout'
+                        })
             
             return expired
+    
+    def get_expiring_soon(self, minutes_remaining: float = 1.0) -> List[Dict]:
+        with self._lock:
+            expiring = []
+            now = datetime.now()
+            
+            for carpool in self.carpools.values():
+                if carpool.status == CarpoolStatus.WAITING_MATCH and carpool.created_at:
+                    elapsed = (now - carpool.created_at).total_seconds() / 60
+                    remaining = self.max_wait_minutes - elapsed
+                    if 0 < remaining <= minutes_remaining:
+                        expiring.append({
+                            'carpool_id': carpool.carpool_id,
+                            'passenger_count': carpool.get_passenger_count(),
+                            'remaining_minutes': round(remaining, 1)
+                        })
+            
+            return expiring
+    
+    def cancel_matching_carpool(self, carpool_id: str, reason: str = "乘客取消") -> bool:
+        with self._lock:
+            if carpool_id not in self.carpools:
+                return False
+            
+            carpool = self.carpools[carpool_id]
+            
+            if carpool.status != CarpoolStatus.WAITING_MATCH:
+                return False
+            
+            carpool.status = CarpoolStatus.CANCELLED
+            
+            for p in carpool.passengers:
+                p.status = PassengerCarpoolStatus.CANCELLED
+                if p.passenger_id in self.waiting_passengers:
+                    del self.waiting_passengers[p.passenger_id]
+            
+            return True
     
     def _calculate_distance(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         R = 6371.0

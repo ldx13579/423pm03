@@ -27,6 +27,16 @@ class DispatchSystem:
         self.assigned_timeout_seconds: int = 20
         
         self._lock = threading.RLock()
+        self._event_callbacks: Dict[str, List] = {
+            'order_created': [],
+            'order_assigned': [],
+            'order_accepted': [],
+            'order_completed': [],
+            'order_cancelled': [],
+            'order_expired': [],
+            'driver_location_updated': [],
+            'driver_status_changed': []
+        }
     
     def register_driver(self, driver: Driver) -> None:
         with self._lock:
@@ -42,15 +52,24 @@ class DispatchSystem:
             self.orders[order.order_id] = order
             self.pending_orders.append(order.order_id)
             
+            self._trigger_event(
+                'order_created',
+                order_id=order.order_id,
+                pickup_lat=order.pickup_latitude,
+                pickup_lon=order.pickup_longitude,
+                status=order.status.value
+            )
+            
+            result = None
             if self.mode == DispatchMode.QUEUE:
                 self.order_queue.append((order.order_id, datetime.now()))
-                return self._dispatch_queue_mode(order)
+                result = self._dispatch_queue_mode(order)
             elif self.mode == DispatchMode.NEAREST:
-                return self._dispatch_nearest_mode(order)
+                result = self._dispatch_nearest_mode(order)
             elif self.mode == DispatchMode.GRAB:
-                return self._dispatch_grab_mode(order)
+                result = self._dispatch_grab_mode(order)
             
-            return None
+            return result
     
     def _dispatch_nearest_mode(self, order: Order) -> Optional[str]:
         idle_drivers = self._get_idle_drivers()
@@ -122,6 +141,14 @@ class DispatchSystem:
         if order.order_id in self.pending_orders:
             self.pending_orders.remove(order.order_id)
         
+        self._trigger_event(
+            'order_assigned',
+            order_id=order.order_id,
+            driver_id=driver.driver_id,
+            pickup_lat=order.pickup_latitude,
+            pickup_lon=order.pickup_longitude
+        )
+        
         return True
     
     def driver_grab_order(self, driver_id: str, order_id: str) -> bool:
@@ -156,6 +183,23 @@ class DispatchSystem:
             if order_id in self.pending_orders:
                 self.pending_orders.remove(order_id)
             
+            self._trigger_event(
+                'order_accepted',
+                order_id=order_id,
+                driver_id=driver_id,
+                pickup_lat=order.pickup_latitude,
+                pickup_lon=order.pickup_longitude
+            )
+            
+            self._trigger_event(
+                'driver_status_changed',
+                driver_id=driver_id,
+                old_status=DriverStatus.IDLE.value,
+                new_status=DriverStatus.BUSY.value,
+                lat=driver.latitude,
+                lon=driver.longitude
+            )
+            
             return True
     
     def driver_accept_order(self, driver_id: str, order_id: str) -> bool:
@@ -175,6 +219,8 @@ class DispatchSystem:
             if driver.status != DriverStatus.IDLE and driver.status != DriverStatus.BUSY:
                 return False
             
+            old_status = driver.status
+            
             if not driver.accept_order(order_id):
                 return False
             
@@ -186,6 +232,24 @@ class DispatchSystem:
             for d in self.drivers.values():
                 if d.driver_id != driver_id and order_id in d.pending_orders:
                     d.remove_pending_order(order_id)
+            
+            self._trigger_event(
+                'order_accepted',
+                order_id=order_id,
+                driver_id=driver_id,
+                pickup_lat=order.pickup_latitude,
+                pickup_lon=order.pickup_longitude
+            )
+            
+            if old_status != driver.status:
+                self._trigger_event(
+                    'driver_status_changed',
+                    driver_id=driver_id,
+                    old_status=old_status.value,
+                    new_status=driver.status.value,
+                    lat=driver.latitude,
+                    lon=driver.longitude
+                )
             
             return True
     
@@ -292,7 +356,22 @@ class DispatchSystem:
     def update_driver_location(self, driver_id: str, lat: float, lon: float) -> bool:
         with self._lock:
             if driver_id in self.drivers:
-                self.drivers[driver_id].update_location(lat, lon)
+                driver = self.drivers[driver_id]
+                old_lat = driver.latitude
+                old_lon = driver.longitude
+                driver.update_location(lat, lon)
+                
+                if old_lat != lat or old_lon != lon:
+                    self._trigger_event(
+                        'driver_location_updated',
+                        driver_id=driver_id,
+                        old_lat=old_lat,
+                        old_lon=old_lon,
+                        new_lat=lat,
+                        new_lon=lon,
+                        is_idle=(driver.status == DriverStatus.IDLE)
+                    )
+                
                 return True
             return False
     
@@ -370,6 +449,14 @@ class DispatchSystem:
                     for driver in self.drivers.values():
                         if order_id in driver.pending_orders:
                             driver.remove_pending_order(order_id)
+                    
+                    self._trigger_event(
+                        'order_expired',
+                        order_id=order_id,
+                        pickup_lat=order.pickup_latitude,
+                        pickup_lon=order.pickup_longitude,
+                        expiry_reason=expiry_reason
+                    )
             
             return expired_orders
     
@@ -441,3 +528,18 @@ class DispatchSystem:
                 o for o in self.orders.values()
                 if o.status == status
             ]
+    
+    def register_event_callback(self, event_type: str, callback) -> None:
+        with self._lock:
+            if event_type in self._event_callbacks:
+                self._event_callbacks[event_type].append(callback)
+    
+    def _trigger_event(self, event_type: str, **kwargs) -> None:
+        if event_type not in self._event_callbacks:
+            return
+        
+        for callback in self._event_callbacks[event_type]:
+            try:
+                callback(**kwargs)
+            except Exception:
+                pass

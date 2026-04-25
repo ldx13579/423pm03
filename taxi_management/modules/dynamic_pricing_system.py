@@ -342,3 +342,175 @@ class DynamicPricingSystem:
                 },
                 'regions_tracked': len(self.demand_metrics_history)
             }
+    
+    def check_and_trigger_surge(
+        self,
+        lat: float,
+        lon: float,
+        pending_orders: int,
+        available_drivers: int,
+        radius_km: float = 2.0
+    ) -> Optional[SurgeZone]:
+        with self._lock:
+            demand_ratio = 0.0
+            if available_drivers > 0:
+                demand_ratio = pending_orders / available_drivers
+            elif pending_orders > 0:
+                demand_ratio = float('inf')
+            
+            surge_level = self._calculate_surge_level(demand_ratio)
+            
+            existing_zone = None
+            for zone in self.surge_zones.values():
+                if zone.is_active() and zone.contains_point(lat, lon):
+                    existing_zone = zone
+                    break
+            
+            if surge_level == SurgeLevel.NORMAL:
+                if existing_zone:
+                    print(f"\n📊 区域供需恢复正常，取消加价区域: {existing_zone.zone_id}")
+                    existing_zone.effective_until = datetime.now()
+                return None
+            
+            if existing_zone:
+                if existing_zone.surge_level == surge_level:
+                    remaining_time = (existing_zone.effective_until - datetime.now()).total_seconds() / 60 if existing_zone.effective_until else 0
+                    if remaining_time < 5:
+                        existing_zone.effective_until = datetime.now() + timedelta(minutes=30)
+                        print(f"\n📊 延长加价区域: {existing_zone.zone_id}, 当前等级: {self.surge_level_names[surge_level]}")
+                    return existing_zone
+                else:
+                    print(f"\n📊 更新加价等级: {self.surge_level_names[existing_zone.surge_level]} -> {self.surge_level_names[surge_level]}")
+                    existing_zone.surge_level = surge_level
+                    existing_zone.surge_multiplier = self.surge_level_multipliers[surge_level]
+                    existing_zone.demand_ratio = demand_ratio
+                    existing_zone.total_orders = pending_orders
+                    existing_zone.available_drivers = available_drivers
+                    if existing_zone.effective_until:
+                        existing_zone.effective_until = datetime.now() + timedelta(minutes=30)
+                    return existing_zone
+            
+            zone_id = f"AUTO_{uuid.uuid4().hex[:8]}"
+            multiplier = self.surge_level_multipliers[surge_level]
+            
+            reason = f"自动触发: 供需比 {demand_ratio:.1f}"
+            if surge_level == SurgeLevel.EXTREME:
+                reason = f"极高峰自动触发: 供需严重失衡 ({pending_orders}订单/{available_drivers}司机)"
+            elif surge_level == SurgeLevel.VERY_HIGH:
+                reason = f"特高峰自动触发: 高需求区域"
+            elif surge_level == SurgeLevel.HIGH:
+                reason = f"高峰自动触发: 需求大于供给"
+            elif surge_level == SurgeLevel.MEDIUM:
+                reason = f"中高峰自动触发: 需求开始增加"
+            elif surge_level == SurgeLevel.LOW:
+                reason = f"低谷自动触发: 供给大于需求"
+            
+            effective_from = datetime.now()
+            effective_until = effective_from + timedelta(minutes=30)
+            
+            zone = SurgeZone(
+                zone_id=zone_id,
+                center_latitude=lat,
+                center_longitude=lon,
+                radius_km=radius_km,
+                surge_multiplier=multiplier,
+                surge_level=surge_level,
+                reason=reason,
+                effective_from=effective_from,
+                effective_until=effective_until
+            )
+            zone.demand_ratio = demand_ratio
+            zone.total_orders = pending_orders
+            zone.available_drivers = available_drivers
+            
+            self.surge_zones[zone_id] = zone
+            
+            level_name = self.surge_level_names[surge_level]
+            print(f"\n{'='*60}")
+            print(f"📊 自动触发动态调价 - {level_name}")
+            print(f"{'='*60}")
+            print(f"区域ID: {zone_id}")
+            print(f"中心位置: 纬度 {lat:.4f}, 经度 {lon:.4f}")
+            print(f"覆盖半径: {radius_km}公里")
+            print(f"加价倍数: {multiplier}x")
+            print(f"供需比: {demand_ratio:.1f}订单/司机")
+            print(f"订单数: {pending_orders}, 空闲司机: {available_drivers}")
+            print(f"有效期: {effective_from.strftime('%H:%M:%S')} - {effective_until.strftime('%H:%M:%S')}")
+            print(f"原因: {reason}")
+            print(f"{'='*60}\n")
+            
+            return zone
+    
+    def check_all_regions_for_surge(
+        self,
+        heatmap_grids: List,
+        drivers: Dict[str, Driver],
+        orders: Dict[str, Order]
+    ) -> List[SurgeZone]:
+        with self._lock:
+            triggered_zones = []
+            
+            for grid in heatmap_grids:
+                pending_orders = grid.order_count if hasattr(grid, 'order_count') else 0
+                available_drivers = grid.driver_count if hasattr(grid, 'driver_count') else 0
+                
+                if pending_orders == 0 and available_drivers == 0:
+                    continue
+                
+                if pending_orders < 3 and available_drivers >= 2:
+                    continue
+                
+                demand_ratio = 0.0
+                if available_drivers > 0:
+                    demand_ratio = pending_orders / available_drivers
+                elif pending_orders > 0:
+                    demand_ratio = float('inf')
+                
+                if demand_ratio <= 1.0 and demand_ratio >= 0.5:
+                    continue
+                
+                zone = self.check_and_trigger_surge(
+                    lat=grid.center_latitude if hasattr(grid, 'center_latitude') else 0,
+                    lon=grid.center_longitude if hasattr(grid, 'center_longitude') else 0,
+                    pending_orders=pending_orders,
+                    available_drivers=available_drivers
+                )
+                
+                if zone:
+                    triggered_zones.append(zone)
+            
+            return triggered_zones
+    
+    def deactivate_expired_zones(self) -> int:
+        with self._lock:
+            deactivated = 0
+            now = datetime.now()
+            
+            for zone_id, zone in list(self.surge_zones.items()):
+                if zone.is_active():
+                    continue
+                
+                if zone.effective_until and (now - zone.effective_until).total_seconds() > 3600:
+                    continue
+                
+                deactivated += 1
+            
+            return deactivated
+    
+    def get_surge_multiplier_for_point(
+        self,
+        lat: float,
+        lon: float
+    ) -> Tuple[float, SurgeLevel, str, Optional[SurgeZone]]:
+        with self._lock:
+            zone = self.get_surge_zone_for_location(lat, lon)
+            
+            if zone:
+                return (
+                    zone.surge_multiplier,
+                    zone.surge_level,
+                    self.surge_level_names[zone.surge_level],
+                    zone
+                )
+            
+            return 1.0, SurgeLevel.NORMAL, "正常", None
